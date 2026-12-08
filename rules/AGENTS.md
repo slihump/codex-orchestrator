@@ -37,8 +37,11 @@ These rules govern multi-agent delegation between the primary Orchestrator and C
 
 - **Never poll background runner tasks:** When `codex-runner.mjs` backgrounds, end your turn and wait for the system completion notification (use `NotificationTimeoutSeconds` if needed). Do **not** call `manage_task(status)` in a loop.
 - **No double-nested worktrees:** Inside a Swarm worker's linked Git worktree, let `codex-runner.mjs` run in-place (default auto-detection) instead of creating `.worktrees/<taskId>` inside another worktree.
-- **Avoid unnecessary `/swarm` overhead:** If work only needs parallel Codex execution, prefer running parallel background `codex-runner.mjs` tasks from a single Orchestrator session over spawning multiple heavy Gemini Swarm workers.
-- **Swarm monitor & worker models:** When using `/swarm` alongside `codex-orchestrator`, **always assign a lightweight model (e.g., `Hydrogen` / low-tier model) to `monitor`** — never run the stall monitor on `Neon High`. For relay-only workers that delegate fixes via `codex-runner.mjs` (`lastIssues` auto-injection + `--post-cmd`), prefer lightweight models instead of duplicating `Neon High` across every worker.
+- **Avoid unnecessary `/swarm` overhead:** If work only needs parallel Codex execution, prefer running parallel background `codex-runner.mjs` tasks from a single Orchestrator session over spawning multiple Gemini Swarm workers.
+- **Swarm model assignment (overrides `native_swarm` default model inheritance):**
+  - Keep the **Coordinator** on `Neon High` (`gemini-4-neon-high`) for planning, architecture, and final integration.
+  - Always assign **`gemini-4-hydrogen-low`** to **`monitor`** (and `narrator` if spawned) — never leave `model` unset so the stall monitor inherits `Neon High`. (If unavailable, run `swarm{action:"models", all:true}` and pick the lowest-tier Hydrogen/Flash model.)
+  - For Swarm workers delegating implementation/verification to `codex-runner.mjs`, prefer **`gemini-4-hydrogen-medium`** (or `gemini-4-hydrogen-high` for complex multi-module slices) and keep them thin: pass `--post-cmd` for builds/tests and let `codex-runner.mjs` auto-inject `lastIssues` into `work`/`escalate` instead of having Gemini re-read dozens of source files on every cycle.
 
 ## 4. Standard Workflow & Hygiene
 
