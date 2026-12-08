@@ -28,8 +28,11 @@ Use [codex-runner.mjs](../../scripts/codex-runner.mjs) located at `${PLUGIN_ROOT
      --task-id "<task-id>" \
      --prompt "<concise design proposal and risk questions>"
    ```
-   For long proposals, write a temporary brief inside `.ag-codex/tmp/` or pass `--prompt-file <path>`. Pass `--effort <level>` to override the default `xhigh` reasoning effort if needed.
-4. **Incorporate feedback.**
-   - Read the compact JSON summary (`advice`, `logPath`) and the tail output (at most 40 lines).
-   - Refine `PLAN.md` and testable acceptance criteria based on Astra's risk findings before calling `/codex-work`.
-   - Only open `.ag-codex/logs/<task-id>.log` if you need details omitted from the summary.
+   Optional flags:
+   - `--prompt-file <path>`: pass a longer brief from `.ag-codex/tmp/`.
+   - `--effort <level>`: override the default `xhigh` reasoning effort (`low|medium|high|xhigh|max|ultra`).
+   - `--verbose`: include full summary (8000 chars) and log tail even on success.
+4. **Wait passively & incorporate feedback.**
+   - If the command backgrounds, end your turn and wait for the completion notification — do **not** poll `manage_task(status)`.
+   - Read the compact JSON summary (`advice`, `logPath`) and refine `PLAN.md` before calling `/codex-work`.
+   - Only open `.ag-codex/logs/<task-id>.log` if details were truncated or an error occurred.

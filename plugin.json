@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-orchestrator",
   "displayName": "Codex Orchestrator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "repository": "https://github.com/slihump/codex-orchestrator",
   "logo": "assets/logo.svg",
   "description": "MCP-free native orchestration bundle that coordinates Codex CLI (Sol worker & Astra advisor/verifier) in isolated Git worktrees with structured verification and automatic escalation.",

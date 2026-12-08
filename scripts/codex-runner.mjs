@@ -3,10 +3,10 @@
  * Codex Orchestrator Runner (Node.js ESM, zero external dependencies)
  *
  * Subcommands:
- *   advise    - Read-only pre-implementation architecture/risk review (astra)
- *   work      - Isolated git worktree implementation & testing (sol)
- *   verify    - Independent read-only diff/test/edge-case audit (astra, JSON verdict)
- *   escalate  - Escalation after repeated failures: astra direct fix or cross-analysis
+ *   advise    - Read-only pre-implementation architecture/risk review (astra, xhigh)
+ *   work      - Isolated implementation & testing (sol, high)
+ *   verify    - Independent read-only diff/test audit (astra, high, JSON verdict, auto reverify)
+ *   escalate  - Escalation after repeated failures (astra, xhigh, capped by --max-escalations)
  *   cleanup   - Remove isolated worktree (and optionally branch/state)
  */
 
@@ -16,11 +16,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 const DEFAULT_TIMEOUT_SEC = 600;
+const DEFAULT_POST_CMD_TIMEOUT_SEC = 300;
 const KILL_GRACE_MS = 5000;
-const MAX_TAIL_LINES = 40;
+const MAX_TAIL_LINES_ERROR = 25;
+const MAX_TAIL_LINES_VERBOSE = 40;
+const MAX_POST_CMD_TAIL_LINES = 20;
 const MAX_DIFF_CHARS = 24000;
-const MAX_FINAL_MSG_CHARS = 8000;
+const MAX_FINAL_MSG_CHARS = 2000;
+const MAX_FINAL_MSG_CHARS_VERBOSE = 8000;
 const ESCALATION_THRESHOLD = 2;
+const DEFAULT_MAX_ESCALATIONS = 2;
 
 const PROFILE_FALLBACKS = {
   sol: { model: 'gpt-6.2-sol', reasoningEffort: 'high' },
@@ -87,8 +92,8 @@ function printUsage() {
 
 Subcommands:
   advise     Run read-only architecture & risk review with astra
-  work       Implement & test task in .worktrees/<taskId> with sol
-  verify     Independently audit worktree diff & tests with astra (PASS/FAIL JSON)
+  work       Implement & test task (sol) in .worktrees/<taskId> or in-place
+  verify     Independently audit diff & tests with astra (PASS/FAIL JSON)
   escalate   Escalate a task (astra direct fix or read-only cross-analysis)
   cleanup    Remove .worktrees/<taskId> (and optionally branch/state)
 
@@ -102,6 +107,20 @@ Common options:
   --profile <name>       Override Codex profile name (default: sol for work, astra otherwise)
   --effort <level>       Override reasoning effort (low|medium|high|xhigh|max|ultra;
                          defaults: work=high, verify=high, advise=xhigh, escalate=xhigh)
+  --verbose              Include full summary (8000 chars) and log tail even on success
+
+Worktree options (work / escalate --mode fix):
+  --in-place             Work directly in --cwd without creating .worktrees/<taskId>
+                         (auto-enabled when already inside a linked git worktree, e.g. Swarm,
+                         unless .worktrees/<taskId> already exists)
+  --create-worktree      Force creating .worktrees/<taskId> even inside a linked worktree
+
+Post-command options (work / escalate --mode fix):
+  --post-cmd <command>   Host-side build/test command to run after Codex exits
+                         (executed via spawn with shell:false; no shell operators)
+  --post-arg <arg>       Additional argument for --post-cmd (repeatable)
+  --post-env <KEY=VAL>   Environment variable for --post-cmd (repeatable)
+  --post-cmd-timeout <s> Timeout in seconds for --post-cmd (default: ${DEFAULT_POST_CMD_TIMEOUT_SEC})
 
 Subcommand options:
   work:
@@ -109,9 +128,14 @@ Subcommand options:
   verify:
     --criteria <text>    Acceptance criteria text to audit against
     --criteria-file <p>  File containing acceptance criteria
-    --worktree <path>    Explicit directory to verify (default: .worktrees/<taskId>)
+    --worktree <path>    Explicit directory to verify
+    --scope <auto|full|reverify>
+                         Audit scope (default: auto -> reverify on 2nd+ FAIL round)
+    --max-escalations <n> Max escalations threshold reported in output (default: ${DEFAULT_MAX_ESCALATIONS})
   escalate:
     --mode <fix|analyze> fix = astra workspace-write edit (default); analyze = read-only
+    --max-escalations <n> Hard cap on escalate --mode fix runs (default: ${DEFAULT_MAX_ESCALATIONS})
+    --force              Override escalation cap guardrail
   cleanup:
     --delete-branch      Also delete git branch codex/<taskId>
     --force              Force worktree removal (and -D branch deletion)
@@ -119,8 +143,8 @@ Subcommand options:
 
 Exit codes:
   0  Success (or verify PASS)
-  1  Runner / CLI / git / timeout error
-  2  Verification FAIL or escalation guardrail triggered
+  1  Runner / CLI / git / timeout / post-cmd error
+  2  Verification FAIL or escalation guardrail/cap triggered
 `;
   process.stdout.write(text);
 }
@@ -128,7 +152,10 @@ Exit codes:
 function parseArgs(argv) {
   const result = {
     subcommand: null,
-    options: {},
+    options: {
+      postArgs: [],
+      postEnvs: [],
+    },
     positionals: [],
   };
 
@@ -151,11 +178,22 @@ function parseArgs(argv) {
     '--criteria-file',
     '--worktree',
     '--mode',
+    '--scope',
+    '--max-escalations',
+    '--post-cmd',
+    '--post-cmd-timeout',
+  ]);
+  const repeatableFlags = new Set([
+    '--post-arg',
+    '--post-env',
   ]);
   const boolFlags = new Set([
     '--force',
     '--delete-branch',
     '--purge-state',
+    '--in-place',
+    '--create-worktree',
+    '--verbose',
     '--help',
     '-h',
   ]);
@@ -178,6 +216,23 @@ function parseArgs(argv) {
     if (boolFlags.has(flag)) {
       const key = camelCaseFlag(flag);
       result.options[key] = true;
+      continue;
+    }
+
+    if (repeatableFlags.has(flag)) {
+      let val = inlineVal;
+      if (val === null) {
+        if (i + 1 >= argv.length) {
+          throw new Error(`Missing value for option ${flag}`);
+        }
+        val = argv[i + 1];
+        i += 1;
+      }
+      if (flag === '--post-arg') {
+        result.options.postArgs.push(val);
+      } else if (flag === '--post-env') {
+        result.options.postEnvs.push(val);
+      }
       continue;
     }
 
@@ -221,15 +276,23 @@ function validateTaskId(taskId) {
   return taskId;
 }
 
-function parseTimeoutSec(raw) {
+function parsePositiveInt(raw, flagName, defaultVal) {
   if (raw === undefined || raw === null || raw === '') {
-    return DEFAULT_TIMEOUT_SEC;
+    return defaultVal;
   }
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0 || !Number.isInteger(num)) {
-    throw new Error(`Invalid --timeout "${raw}". Expected a positive integer (seconds).`);
+    throw new Error(`Invalid ${flagName} "${raw}". Expected a positive integer.`);
   }
   return num;
+}
+
+function parseTimeoutSec(raw) {
+  return parsePositiveInt(raw, '--timeout', DEFAULT_TIMEOUT_SEC);
+}
+
+function parseMaxEscalations(raw) {
+  return parsePositiveInt(raw, '--max-escalations', DEFAULT_MAX_ESCALATIONS);
 }
 
 function parseReasoningEffort(raw, subcommand) {
@@ -243,6 +306,84 @@ function parseReasoningEffort(raw, subcommand) {
     );
   }
   return normalized;
+}
+
+function parseVerifyScope(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return 'auto';
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (!['auto', 'full', 'reverify'].includes(normalized)) {
+    throw new Error(`Invalid --scope "${raw}". Expected one of: auto, full, reverify.`);
+  }
+  return normalized;
+}
+
+function tokenizeSimpleCommand(cmdStr) {
+  if (/[\n\r]/.test(cmdStr)) {
+    throw new Error('Invalid --post-cmd: multiline commands are not allowed.');
+  }
+
+  const forbiddenUnquoted = /[;&|`$<>()]/;
+  const tokens = [];
+  let current = '';
+  let quote = null;
+
+  for (let i = 0; i < cmdStr.length; i += 1) {
+    const ch = cmdStr[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === '\\' && quote === '"' && i + 1 < cmdStr.length) {
+        current += cmdStr[i + 1];
+        i += 1;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (forbiddenUnquoted.test(ch)) {
+      throw new Error(
+        'Invalid --post-cmd: shell operators (;, &, |, `, $, <, >, parens) are not allowed. Pass a direct executable and arguments, and use --post-env KEY=VAL for environment variables.'
+      );
+    } else if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+
+  if (quote) {
+    throw new Error('Invalid --post-cmd: unterminated quote.');
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  if (tokens.length === 0) {
+    throw new Error('Invalid --post-cmd: command is empty.');
+  }
+
+  return tokens;
+}
+
+function parsePostEnvPairs(pairs) {
+  const env = { ...process.env };
+  for (const pair of pairs || []) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) {
+      throw new Error(`Invalid --post-env "${pair}". Expected KEY=VALUE.`);
+    }
+    const key = pair.slice(0, eq).trim();
+    const val = pair.slice(eq + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      throw new Error(`Invalid environment variable name in --post-env: "${key}".`);
+    }
+    env[key] = val;
+  }
+  return env;
 }
 
 async function readStdinIfPiped() {
@@ -270,7 +411,11 @@ async function resolveTextInput(inlineText, filePath, cwd, allowStdin = true) {
   return '';
 }
 
-function spawnCommand(bin, args, { cwd, env, stdinText = null, timeoutMs = 60000, logStream = null } = {}) {
+function spawnCommand(
+  bin,
+  args,
+  { cwd, env, stdinText = null, timeoutMs = 60000, logStream = null, maxTailLines = MAX_TAIL_LINES_VERBOSE } = {}
+) {
   return new Promise((resolve) => {
     const startTime = Date.now();
     const isPosix = process.platform !== 'win32';
@@ -301,7 +446,7 @@ function spawnCommand(bin, args, { cwd, env, stdinText = null, timeoutMs = 60000
       partialLine = lines.pop() ?? '';
       for (const line of lines) {
         combinedTail.push(line);
-        if (combinedTail.length > MAX_TAIL_LINES) {
+        if (combinedTail.length > maxTailLines) {
           combinedTail.shift();
         }
       }
@@ -362,7 +507,7 @@ function spawnCommand(bin, args, { cwd, env, stdinText = null, timeoutMs = 60000
         signal: null,
         stdout,
         stderr: stderr + errMsg,
-        tailLines: finalizeTail(combinedTail, partialLine),
+        tailLines: finalizeTail(combinedTail, partialLine, maxTailLines),
         timedOut,
         durationMs: Date.now() - startTime,
         spawnError: err.message,
@@ -379,7 +524,7 @@ function spawnCommand(bin, args, { cwd, env, stdinText = null, timeoutMs = 60000
         signal,
         stdout,
         stderr,
-        tailLines: finalizeTail(combinedTail, partialLine),
+        tailLines: finalizeTail(combinedTail, partialLine, maxTailLines),
         timedOut,
         durationMs: Date.now() - startTime,
         spawnError: null,
@@ -394,12 +539,12 @@ function spawnCommand(bin, args, { cwd, env, stdinText = null, timeoutMs = 60000
   });
 }
 
-function finalizeTail(tailLines, partialLine) {
+function finalizeTail(tailLines, partialLine, maxTailLines) {
   const out = [...tailLines];
   if (partialLine.length > 0) {
     out.push(partialLine);
   }
-  return out.slice(-MAX_TAIL_LINES);
+  return out.slice(-maxTailLines);
 }
 
 async function runGit(args, cwd) {
@@ -419,6 +564,14 @@ async function resolveGitContext(cwd) {
   }
   const repoRoot = top.stdout;
 
+  const gitDirRes = await runGit(['rev-parse', '--git-dir'], repoRoot);
+  if (!gitDirRes.ok) {
+    throw new Error(`Failed to resolve git dir: ${gitDirRes.stderr}`);
+  }
+  const gitDir = path.isAbsolute(gitDirRes.stdout)
+    ? gitDirRes.stdout
+    : path.resolve(repoRoot, gitDirRes.stdout);
+
   const common = await runGit(['rev-parse', '--git-common-dir'], repoRoot);
   if (!common.ok) {
     throw new Error(`Failed to resolve git common dir: ${common.stderr}`);
@@ -427,7 +580,8 @@ async function resolveGitContext(cwd) {
     ? common.stdout
     : path.resolve(repoRoot, common.stdout);
 
-  return { repoRoot, gitCommonDir };
+  const isLinkedWorktree = fs.realpathSync(gitDir) !== fs.realpathSync(gitCommonDir);
+  return { repoRoot, gitDir, gitCommonDir, isLinkedWorktree };
 }
 
 function ensureLocalGitExcludes(gitCommonDir) {
@@ -511,21 +665,29 @@ function getOrCreateTaskState(state, taskId) {
     state.tasks[taskId] = {
       taskId,
       status: 'initialized',
+      inPlace: false,
       baseRef: null,
       baseSha: null,
       branch: `codex/${taskId}`,
       worktreePath: null,
       consecutiveFailures: 0,
       totalFailures: 0,
+      escalationCount: 0,
+      verifyCount: 0,
       escalateRecommended: false,
       lastVerdict: null,
       lastSummary: null,
       lastIssues: [],
+      lastPostCmd: null,
       history: [],
       createdAt: now,
       updatedAt: now,
     };
   }
+  if (state.tasks[taskId].escalationCount === undefined) state.tasks[taskId].escalationCount = 0;
+  if (state.tasks[taskId].verifyCount === undefined) state.tasks[taskId].verifyCount = 0;
+  if (state.tasks[taskId].inPlace === undefined) state.tasks[taskId].inPlace = false;
+  if (state.tasks[taskId].lastPostCmd === undefined) state.tasks[taskId].lastPostCmd = null;
   return state.tasks[taskId];
 }
 
@@ -579,6 +741,7 @@ async function runCodexExec({
   logPath,
   tmpDir,
   outputSchemaPath = null,
+  verbose = false,
 }) {
   const runId = `${Date.now()}-${process.pid}`;
   const lastMsgPath = path.join(tmpDir, `${taskId}-${subcommand}-${runId}.last.txt`);
@@ -617,6 +780,7 @@ async function runCodexExec({
     stdinText: prompt,
     timeoutMs: timeoutSec * 1000,
     logStream,
+    maxTailLines: verbose ? MAX_TAIL_LINES_VERBOSE : MAX_TAIL_LINES_ERROR,
   });
 
   logStream.write(
@@ -642,28 +806,78 @@ async function runCodexExec({
   };
 }
 
+async function runPostCommand(opts, workDir, logPath, taskId) {
+  if (!opts.postCmd) {
+    return null;
+  }
+
+  const baseTokens = tokenizeSimpleCommand(opts.postCmd);
+  const bin = baseTokens[0];
+  const args = [...baseTokens.slice(1), ...(opts.postArgs || [])];
+  const env = parsePostEnvPairs(opts.postEnvs);
+  const timeoutSec = parsePositiveInt(opts.postCmdTimeout, '--post-cmd-timeout', DEFAULT_POST_CMD_TIMEOUT_SEC);
+  const displayCmd = [bin, ...args].join(' ');
+
+  const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+  logStream.write(`\n=== [${new Date().toISOString()}] POST_CMD taskId=${taskId} cwd=${workDir} cmd=${displayCmd} ===\n`);
+
+  const res = await spawnCommand(bin, args, {
+    cwd: workDir,
+    env,
+    timeoutMs: timeoutSec * 1000,
+    logStream,
+    maxTailLines: MAX_POST_CMD_TAIL_LINES,
+  });
+
+  logStream.write(
+    `\n=== [${new Date().toISOString()}] END POST_CMD exitCode=${res.code} timedOut=${res.timedOut} durationMs=${res.durationMs} ===\n`
+  );
+  await new Promise((resolve) => logStream.end(resolve));
+
+  const ok = res.code === 0 && !res.timedOut;
+  const summary = {
+    command: displayCmd,
+    ok,
+    exitCode: res.code,
+    timedOut: res.timedOut,
+    durationMs: res.durationMs,
+    timestamp: new Date().toISOString(),
+  };
+
+  if (!ok || opts.verbose) {
+    summary.tailLines = res.tailLines.slice(-MAX_POST_CMD_TAIL_LINES);
+  }
+  return summary;
+}
+
 function truncateText(text, maxChars) {
   if (!text || text.length <= maxChars) return text || '';
   return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars; see full log]`;
 }
 
-function emitOutput(summaryObj, tailLines = []) {
+function emitOutput(summaryObj, { tailLines = [], includeTail = false, verbose = false } = {}) {
   process.stdout.write(`${JSON.stringify(summaryObj, null, 2)}\n`);
-  if (tailLines && tailLines.length > 0) {
-    const capped = tailLines.slice(-MAX_TAIL_LINES);
+  if ((includeTail || verbose) && tailLines && tailLines.length > 0) {
+    const cap = verbose ? MAX_TAIL_LINES_VERBOSE : MAX_TAIL_LINES_ERROR;
+    const capped = tailLines.slice(-cap);
     process.stdout.write(`\n--- LOG TAIL (last ${capped.length} lines) ---\n`);
     process.stdout.write(`${capped.join('\n')}\n`);
   }
 }
 
-async function ensureWorktree(repoRoot, taskId, baseRefOpt, existingTaskState) {
+async function resolveWorkTarget(gitCtx, taskId, opts, existingTaskState) {
+  const { repoRoot, isLinkedWorktree } = gitCtx;
   const worktreesDir = path.join(repoRoot, '.worktrees');
-  const worktreePath = path.join(worktreesDir, taskId);
-  const branch = `codex/${taskId}`;
+  const nestedWorktreePath = path.join(worktreesDir, taskId);
+  const nestedExists = fs.existsSync(nestedWorktreePath);
 
-  fs.mkdirSync(worktreesDir, { recursive: true });
+  // Backward compatibility: if .worktrees/<taskId> already exists, keep using it unless --in-place was explicitly requested.
+  const useInPlace = Boolean(
+    opts.inPlace ||
+      (!opts.createWorktree && !nestedExists && (existingTaskState?.inPlace || isLinkedWorktree))
+  );
 
-  const resolvedBaseRef = baseRefOpt || existingTaskState?.baseRef || 'HEAD';
+  const resolvedBaseRef = opts.base || existingTaskState?.baseRef || 'HEAD';
   const baseShaRes = await runGit(['rev-parse', resolvedBaseRef], repoRoot);
   if (!baseShaRes.ok) {
     throw new Error(
@@ -672,36 +886,56 @@ async function ensureWorktree(repoRoot, taskId, baseRefOpt, existingTaskState) {
   }
   const baseSha = existingTaskState?.baseSha || baseShaRes.stdout;
 
-  if (fs.existsSync(worktreePath)) {
-    const check = await runGit(['rev-parse', '--is-inside-work-tree'], worktreePath);
+  if (useInPlace) {
+    const currentBranchRes = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot);
+    return {
+      worktreePath: repoRoot,
+      branch: currentBranchRes.ok ? currentBranchRes.stdout : 'HEAD',
+      baseRef: resolvedBaseRef,
+      baseSha,
+      created: false,
+      inPlace: true,
+      autoInPlaceReason: !opts.inPlace && isLinkedWorktree ? 'linked_git_worktree_detected' : null,
+    };
+  }
+
+  const branch = `codex/${taskId}`;
+  fs.mkdirSync(worktreesDir, { recursive: true });
+
+  if (nestedExists) {
+    const check = await runGit(['rev-parse', '--is-inside-work-tree'], nestedWorktreePath);
     if (!check.ok) {
-      throw new Error(`Path exists but is not a valid git worktree: ${worktreePath}`);
+      throw new Error(`Path exists but is not a valid git worktree: ${nestedWorktreePath}`);
     }
     return {
-      worktreePath,
+      worktreePath: nestedWorktreePath,
       branch,
       baseRef: resolvedBaseRef,
       baseSha,
       created: false,
+      inPlace: false,
+      autoInPlaceReason: null,
     };
   }
 
   const branchCheck = await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot);
   const addArgs = branchCheck.ok
-    ? ['worktree', 'add', worktreePath, branch]
-    : ['worktree', 'add', '-b', branch, worktreePath, baseShaRes.stdout];
+    ? ['worktree', 'add', nestedWorktreePath, branch]
+    : ['worktree', 'add', '-b', branch, nestedWorktreePath, baseShaRes.stdout];
 
   const addRes = await runGit(addArgs, repoRoot);
   if (!addRes.ok) {
-    throw new Error(`Failed to create worktree at ${worktreePath}: ${addRes.stderr}`);
+    throw new Error(`Failed to create worktree at ${nestedWorktreePath}: ${addRes.stderr}`);
   }
 
   return {
-    worktreePath,
+    worktreePath: nestedWorktreePath,
     branch,
     baseRef: resolvedBaseRef,
     baseSha: baseShaRes.stdout,
     created: true,
+    inPlace: false,
+    autoInPlaceReason: null,
   };
 }
 
@@ -751,8 +985,8 @@ function parseVerifyJson(rawText) {
 
 async function handleAdvise(opts) {
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const { repoRoot, gitCommonDir } = await resolveGitContext(cwd);
-  ensureLocalGitExcludes(gitCommonDir);
+  const gitCtx = await resolveGitContext(cwd);
+  ensureLocalGitExcludes(gitCtx.gitCommonDir);
 
   const taskId = opts.taskId
     ? validateTaskId(opts.taskId)
@@ -765,7 +999,7 @@ async function handleAdvise(opts) {
     throw new Error('advise requires --prompt, --prompt-file, or stdin input.');
   }
 
-  const agPaths = getAgPaths(repoRoot, taskId);
+  const agPaths = getAgPaths(gitCtx.repoRoot, taskId);
   ensureDirs(agPaths);
 
   const wrappedPrompt = [
@@ -784,14 +1018,16 @@ async function handleAdvise(opts) {
     profile,
     reasoningEffort,
     sandbox: 'read-only',
-    execDir: repoRoot,
+    execDir: gitCtx.repoRoot,
     prompt: wrappedPrompt,
     timeoutSec,
     logPath: agPaths.logPath,
     tmpDir: agPaths.tmpDir,
+    verbose: Boolean(opts.verbose),
   });
 
   const ok = execRes.code === 0 && !execRes.timedOut;
+  const maxChars = opts.verbose ? MAX_FINAL_MSG_CHARS_VERBOSE : MAX_FINAL_MSG_CHARS;
   emitOutput(
     {
       ok,
@@ -801,14 +1037,18 @@ async function handleAdvise(opts) {
       profileSource: execRes.profileSource,
       reasoningEffort: execRes.reasoningEffort,
       sandbox: 'read-only',
-      cwd: repoRoot,
+      cwd: gitCtx.repoRoot,
       exitCode: execRes.code,
       timedOut: execRes.timedOut,
       durationMs: execRes.durationMs,
       logPath: agPaths.logPath,
-      advice: truncateText(execRes.finalMessage, MAX_FINAL_MSG_CHARS),
+      advice: truncateText(execRes.finalMessage, maxChars),
     },
-    execRes.tailLines
+    {
+      tailLines: execRes.tailLines,
+      includeTail: !ok,
+      verbose: Boolean(opts.verbose),
+    }
   );
 
   process.exitCode = ok ? 0 : 1;
@@ -816,8 +1056,8 @@ async function handleAdvise(opts) {
 
 async function handleWork(opts) {
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const { repoRoot, gitCommonDir } = await resolveGitContext(cwd);
-  ensureLocalGitExcludes(gitCommonDir);
+  const gitCtx = await resolveGitContext(cwd);
+  ensureLocalGitExcludes(gitCtx.gitCommonDir);
 
   const taskId = validateTaskId(opts.taskId);
   const timeoutSec = parseTimeoutSec(opts.timeout);
@@ -828,7 +1068,7 @@ async function handleWork(opts) {
     throw new Error('work requires --prompt, --prompt-file, or stdin input.');
   }
 
-  const agPaths = getAgPaths(repoRoot, taskId);
+  const agPaths = getAgPaths(gitCtx.repoRoot, taskId);
   ensureDirs(agPaths);
   const state = loadState(agPaths.statePath);
   const taskState = getOrCreateTaskState(state, taskId);
@@ -849,8 +1089,9 @@ async function handleWork(opts) {
     return;
   }
 
-  const wt = await ensureWorktree(repoRoot, taskId, opts.base, taskState);
+  const wt = await resolveWorkTarget(gitCtx, taskId, opts, taskState);
   taskState.status = 'working';
+  taskState.inPlace = wt.inPlace;
   taskState.baseRef = wt.baseRef;
   taskState.baseSha = wt.baseSha;
   taskState.branch = wt.branch;
@@ -862,11 +1103,17 @@ async function handleWork(opts) {
       ? `\n\n--- PREVIOUS VERIFICATION ISSUES TO FIX ---\n${JSON.stringify(taskState.lastIssues, null, 2)}`
       : '';
 
+  const postCmdNote = opts.postCmd
+    ? '\nNote: The host runner will execute the build/test command immediately after you finish. Do NOT hang running network- or cache-blocked host builds inside the sandbox.'
+    : '';
+
   const wrappedPrompt = [
-    'You are acting as the isolated Worker (Sol) inside a dedicated Git worktree.',
+    wt.inPlace
+      ? 'You are acting as the Worker (Sol) inside an already-isolated workspace.'
+      : 'You are acting as the isolated Worker (Sol) inside a dedicated Git worktree.',
     'Follow the project-local AGENTS.md / GEMINI.md rules (build, test, style, forbidden files) with highest priority.',
-    'Implement the requested changes cleanly inside this worktree, run relevant tests, and report what you changed and the exact test commands & outcomes.',
-    'Do NOT modify files outside this worktree and do NOT edit project AGENTS.md or global ~/.gemini/GEMINI.md.',
+    'Implement the requested changes cleanly inside this workspace, run fast local checks if available, and report concisely what you changed and any test outcomes.',
+    'Do NOT modify files outside this workspace and do NOT edit project AGENTS.md or global ~/.gemini/GEMINI.md.' + postCmdNote,
     '',
     '--- TASK INSTRUCTIONS ---',
     prompt,
@@ -884,64 +1131,93 @@ async function handleWork(opts) {
     timeoutSec,
     logPath: agPaths.logPath,
     tmpDir: agPaths.tmpDir,
+    verbose: Boolean(opts.verbose),
   });
 
+  const codexOk = execRes.code === 0 && !execRes.timedOut;
+  let postCmdRes = null;
+  if (codexOk && opts.postCmd) {
+    postCmdRes = await runPostCommand(opts, wt.worktreePath, agPaths.logPath, taskId);
+    taskState.lastPostCmd = postCmdRes;
+  }
+
   const diffInfo = await collectWorktreeDiffSummary(wt.worktreePath, wt.baseSha);
-  const ok = execRes.code === 0 && !execRes.timedOut;
+  const ok = codexOk && (!postCmdRes || postCmdRes.ok);
 
   pushHistory(taskState, {
     command: 'work',
     profile,
     reasoningEffort: execRes.reasoningEffort,
+    inPlace: wt.inPlace,
     exitCode: execRes.code,
     timedOut: execRes.timedOut,
+    postCmdOk: postCmdRes ? postCmdRes.ok : null,
     durationMs: execRes.durationMs,
   });
   saveState(agPaths.statePath, state);
 
-  emitOutput(
-    {
-      ok,
-      command: 'work',
-      taskId,
-      profile,
-      profileSource: execRes.profileSource,
-      reasoningEffort: execRes.reasoningEffort,
-      sandbox: 'workspace-write',
-      worktreePath: wt.worktreePath,
-      worktreeCreated: wt.created,
-      branch: wt.branch,
-      baseRef: wt.baseRef,
-      baseSha: wt.baseSha,
-      exitCode: execRes.code,
-      timedOut: execRes.timedOut,
-      durationMs: execRes.durationMs,
-      gitStatus: diffInfo.status,
-      diffStat: diffInfo.diffStat,
-      untrackedFiles: diffInfo.untrackedFiles,
-      consecutiveFailures: taskState.consecutiveFailures,
-      escalateRecommended: taskState.escalateRecommended,
-      statePath: agPaths.statePath,
-      logPath: agPaths.logPath,
-      summary: truncateText(execRes.finalMessage, MAX_FINAL_MSG_CHARS),
-    },
-    execRes.tailLines
-  );
+  const maxChars = opts.verbose ? MAX_FINAL_MSG_CHARS_VERBOSE : MAX_FINAL_MSG_CHARS;
+  const output = {
+    ok,
+    command: 'work',
+    taskId,
+    profile,
+    profileSource: execRes.profileSource,
+    reasoningEffort: execRes.reasoningEffort,
+    sandbox: 'workspace-write',
+    inPlace: wt.inPlace,
+    worktreePath: wt.worktreePath,
+    worktreeCreated: wt.created,
+    branch: wt.branch,
+    baseRef: wt.baseRef,
+    baseSha: wt.baseSha,
+    exitCode: execRes.code,
+    timedOut: execRes.timedOut,
+    durationMs: execRes.durationMs,
+    gitStatus: diffInfo.status,
+    diffStat: diffInfo.diffStat,
+    untrackedFiles: diffInfo.untrackedFiles,
+    consecutiveFailures: taskState.consecutiveFailures,
+    escalationCount: taskState.escalationCount,
+    escalateRecommended: taskState.escalateRecommended,
+    statePath: agPaths.statePath,
+    logPath: agPaths.logPath,
+    summary: truncateText(execRes.finalMessage, maxChars),
+  };
+
+  if (wt.autoInPlaceReason) {
+    output.autoInPlaceReason = wt.autoInPlaceReason;
+  }
+  if (postCmdRes) {
+    output.postCmd = postCmdRes;
+  }
+  if (execRes.timedOut) {
+    output.resumeHint =
+      'Codex timed out, but partial edits above remain in the workspace. Resume with a narrower follow-up prompt covering only the unfinished items.';
+  }
+
+  emitOutput(output, {
+    tailLines: execRes.tailLines,
+    includeTail: !codexOk,
+    verbose: Boolean(opts.verbose),
+  });
 
   process.exitCode = ok ? 0 : 1;
 }
 
 async function handleVerify(opts) {
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const { repoRoot, gitCommonDir } = await resolveGitContext(cwd);
-  ensureLocalGitExcludes(gitCommonDir);
+  const gitCtx = await resolveGitContext(cwd);
+  ensureLocalGitExcludes(gitCtx.gitCommonDir);
 
   const taskId = validateTaskId(opts.taskId);
   const timeoutSec = parseTimeoutSec(opts.timeout);
   const profile = opts.profile || 'astra';
   const reasoningEffort = parseReasoningEffort(opts.effort, 'verify');
+  const requestedScope = parseVerifyScope(opts.scope);
+  const maxEscalations = parseMaxEscalations(opts.maxEscalations);
 
-  const agPaths = getAgPaths(repoRoot, taskId);
+  const agPaths = getAgPaths(gitCtx.repoRoot, taskId);
   ensureDirs(agPaths);
 
   const state = loadState(agPaths.statePath);
@@ -949,9 +1225,11 @@ async function handleVerify(opts) {
 
   const targetDir = opts.worktree
     ? path.resolve(cwd, opts.worktree)
-    : fs.existsSync(agPaths.worktreePath)
-      ? agPaths.worktreePath
-      : repoRoot;
+    : taskState.worktreePath && fs.existsSync(taskState.worktreePath)
+      ? taskState.worktreePath
+      : fs.existsSync(agPaths.worktreePath)
+        ? agPaths.worktreePath
+        : gitCtx.repoRoot;
 
   if (!fs.existsSync(targetDir)) {
     throw new Error(`Target worktree/directory does not exist: ${targetDir}`);
@@ -964,18 +1242,47 @@ async function handleVerify(opts) {
   const baseSha = opts.base || taskState.baseSha || 'HEAD';
   const diffInfo = await collectWorktreeDiffSummary(targetDir, baseSha);
 
+  const hasPriorFail =
+    taskState.lastVerdict === 'FAIL' && Array.isArray(taskState.lastIssues) && taskState.lastIssues.length > 0;
+  const effectiveScope =
+    requestedScope === 'auto' ? (hasPriorFail ? 'reverify' : 'full') : requestedScope;
+
   const schemaPath = path.join(agPaths.schemasDir, 'verify-output.schema.json');
   fs.writeFileSync(schemaPath, `${JSON.stringify(VERIFY_OUTPUT_SCHEMA, null, 2)}\n`, 'utf8');
+
+  const postCmdBlock = taskState.lastPostCmd
+    ? [
+        '',
+        '--- LATEST HOST POST-CMD BUILD/TEST RESULT ---',
+        JSON.stringify(taskState.lastPostCmd, null, 2),
+      ].join('\n')
+    : '';
+
+  const scopeInstructions =
+    effectiveScope === 'reverify'
+      ? [
+          'AUDIT MODE: RE-VERIFICATION (follow-up round after prior FAIL).',
+          'Prevent moving goalposts: focus strictly on (1) verifying every prior blocker/major issue listed below is resolved, (2) checking whether the latest edits introduced any concrete, reproducible regression, and (3) verifying test results.',
+          'Do NOT return verdict="FAIL" for brand-new speculative/theoretical edge cases or stylistic nitpicks outside the prior issues and acceptance criteria; report non-blocking observations as severity="minor" with verdict="PASS".',
+          '',
+          '--- PRIOR VERIFICATION ISSUES TO RE-VERIFY ---',
+          JSON.stringify(taskState.lastIssues || [], null, 2),
+        ]
+      : [
+          'AUDIT MODE: FULL AUDIT (first-pass review).',
+          'Check: (1) diff quality & scope, (2) real edge cases & error handling, (3) numerical/logical consistency, (4) test coverage & actual test results, and (5) compliance with project AGENTS.md / GEMINI.md rules.',
+          'Set verdict="FAIL" only for real blocker/major defects that violate acceptance criteria, break correctness, or fail tests; put stylistic or theoretical polish in severity="minor" without failing.',
+        ];
 
   const wrappedPrompt = [
     'You are acting as the independent READ-ONLY Verifier (Astra).',
     'Audit the implementation in this working directory strictly and objectively.',
-    'Check: (1) diff quality & scope, (2) edge cases & error handling, (3) numerical/logical consistency, (4) test coverage & actual test execution (run read-only test commands where possible), and (5) compliance with project AGENTS.md / GEMINI.md rules.',
     'Do NOT modify any files. Return ONLY JSON matching the provided output schema.',
-    'Set verdict="PASS" only if all acceptance criteria are met with no blocker or major issues; otherwise set verdict="FAIL" with concrete, actionable issues.',
+    ...scopeInstructions,
     '',
     '--- ACCEPTANCE CRITERIA / CONTEXT ---',
     criteria || '(No explicit criteria supplied; verify correctness, edge cases, tests, and code quality based on the diff and repository.)',
+    postCmdBlock,
     '',
     '--- GIT STATUS ---',
     diffInfo.status || '(clean)',
@@ -1002,6 +1309,7 @@ async function handleVerify(opts) {
     logPath: agPaths.logPath,
     tmpDir: agPaths.tmpDir,
     outputSchemaPath: schemaPath,
+    verbose: Boolean(opts.verbose),
   });
 
   const parsed = parseVerifyJson(execRes.finalMessage);
@@ -1040,9 +1348,11 @@ async function handleVerify(opts) {
   }
 
   const passed = verification.verdict === 'PASS';
+  taskState.verifyCount = (taskState.verifyCount || 0) + 1;
   if (passed) {
     taskState.status = 'verified_pass';
     taskState.consecutiveFailures = 0;
+    taskState.escalationCount = 0;
     taskState.escalateRecommended = false;
   } else {
     taskState.status = 'verified_fail';
@@ -1055,13 +1365,18 @@ async function handleVerify(opts) {
   taskState.lastIssues = verification.issues || [];
   taskState.worktreePath = targetDir;
 
+  const escalationCapReached = !passed && (taskState.escalationCount || 0) >= maxEscalations;
+
   pushHistory(taskState, {
     command: 'verify',
     profile,
     reasoningEffort: execRes.reasoningEffort,
+    verifyScope: effectiveScope,
     verdict: verification.verdict,
     consecutiveFailures: taskState.consecutiveFailures,
+    escalationCount: taskState.escalationCount,
     escalateRecommended: taskState.escalateRecommended,
+    escalationCapReached,
     exitCode: execRes.code,
     timedOut: execRes.timedOut,
     durationMs: execRes.durationMs,
@@ -1076,12 +1391,16 @@ async function handleVerify(opts) {
       profile,
       profileSource: execRes.profileSource,
       reasoningEffort: execRes.reasoningEffort,
+      verifyScope: effectiveScope,
       sandbox: 'read-only',
       worktreePath: targetDir,
       verdict: verification.verdict,
       consecutiveFailures: taskState.consecutiveFailures,
       totalFailures: taskState.totalFailures,
+      escalationCount: taskState.escalationCount,
+      maxEscalations,
       escalateRecommended: taskState.escalateRecommended,
+      escalationCapReached,
       exitCode: execRes.code,
       timedOut: execRes.timedOut,
       durationMs: execRes.durationMs,
@@ -1089,7 +1408,11 @@ async function handleVerify(opts) {
       logPath: agPaths.logPath,
       verification,
     },
-    execRes.tailLines
+    {
+      tailLines: execRes.tailLines,
+      includeTail: !execSucceeded || !parsed.ok,
+      verbose: Boolean(opts.verbose),
+    }
   );
 
   process.exitCode = passed ? 0 : execSucceeded ? 2 : 1;
@@ -1097,41 +1420,74 @@ async function handleVerify(opts) {
 
 async function handleEscalate(opts) {
   const cwd = path.resolve(opts.cwd || process.cwd());
-  const { repoRoot, gitCommonDir } = await resolveGitContext(cwd);
-  ensureLocalGitExcludes(gitCommonDir);
+  const gitCtx = await resolveGitContext(cwd);
+  ensureLocalGitExcludes(gitCtx.gitCommonDir);
 
   const taskId = validateTaskId(opts.taskId);
   const timeoutSec = parseTimeoutSec(opts.timeout);
   const profile = opts.profile || 'astra';
   const reasoningEffort = parseReasoningEffort(opts.effort, 'escalate');
+  const maxEscalations = parseMaxEscalations(opts.maxEscalations);
   const mode = (opts.mode || 'fix').toLowerCase();
   if (mode !== 'fix' && mode !== 'analyze') {
     throw new Error(`Invalid --mode "${opts.mode}". Expected "fix" or "analyze".`);
   }
 
-  const agPaths = getAgPaths(repoRoot, taskId);
+  const agPaths = getAgPaths(gitCtx.repoRoot, taskId);
   ensureDirs(agPaths);
   const state = loadState(agPaths.statePath);
   const taskState = getOrCreateTaskState(state, taskId);
 
+  if (mode === 'fix' && (taskState.escalationCount || 0) >= maxEscalations && !opts.force) {
+    emitOutput({
+      ok: false,
+      command: 'escalate',
+      mode,
+      taskId,
+      blockedByEscalationCap: true,
+      escalationCapReached: true,
+      escalationCount: taskState.escalationCount,
+      maxEscalations,
+      consecutiveFailures: taskState.consecutiveFailures,
+      lastIssues: taskState.lastIssues || [],
+      message: `Task "${taskId}" reached the escalation cap (${taskState.escalationCount}/${maxEscalations}). Stop looping and escalate to the Coordinator or User (or run --mode analyze / pass --force to override).`,
+      statePath: agPaths.statePath,
+      logPath: agPaths.logPath,
+    });
+    process.exitCode = 2;
+    return;
+  }
+
   const extraPrompt = await resolveTextInput(opts.prompt, opts.promptFile, cwd, true);
   let execDir;
   let sandbox;
+  let inPlace = Boolean(taskState.inPlace);
 
   if (mode === 'fix') {
-    const wt = await ensureWorktree(repoRoot, taskId, opts.base, taskState);
+    const wt = await resolveWorkTarget(gitCtx, taskId, opts, taskState);
     execDir = wt.worktreePath;
     sandbox = 'workspace-write';
+    inPlace = wt.inPlace;
+    taskState.inPlace = wt.inPlace;
     taskState.baseRef = wt.baseRef;
     taskState.baseSha = wt.baseSha;
     taskState.branch = wt.branch;
     taskState.worktreePath = wt.worktreePath;
   } else {
-    execDir = fs.existsSync(agPaths.worktreePath) ? agPaths.worktreePath : repoRoot;
+    execDir =
+      taskState.worktreePath && fs.existsSync(taskState.worktreePath)
+        ? taskState.worktreePath
+        : fs.existsSync(agPaths.worktreePath)
+          ? agPaths.worktreePath
+          : gitCtx.repoRoot;
     sandbox = 'read-only';
   }
 
   const diffInfo = await collectWorktreeDiffSummary(execDir, taskState.baseSha || 'HEAD');
+  const postCmdNote =
+    mode === 'fix' && opts.postCmd
+      ? '\nNote: The host runner will execute the build/test command immediately after you finish. Do NOT hang running network- or cache-blocked host builds inside the sandbox.'
+      : '';
 
   const wrappedPrompt = [
     mode === 'fix'
@@ -1139,16 +1495,16 @@ async function handleEscalate(opts) {
       : 'You are acting as the ESCALATION ANALYST (Astra, read-only) for cross root-cause analysis with the Orchestrator (Neon).',
     'Respect project-local AGENTS.md / GEMINI.md rules with highest priority.',
     mode === 'fix'
-      ? 'Diagnose the true root cause, apply a minimal, clean, complete fix inside this worktree, run all relevant tests, and report the root cause, changes, and test results.'
+      ? 'Diagnose the true root cause, apply a minimal, clean, complete fix strictly targeting the recorded issues without unnecessary refactors, and report the root cause and exact changes.' + postCmdNote
       : 'Do NOT modify files. Perform a deep root-cause diagnosis explaining why previous attempts failed, exact file/line evidence, competing hypotheses, and a concrete minimal remediation plan.',
     '',
-    `--- FAILURE HISTORY (consecutiveFailures=${taskState.consecutiveFailures}, totalFailures=${taskState.totalFailures}) ---`,
+    `--- FAILURE HISTORY (consecutiveFailures=${taskState.consecutiveFailures}, totalFailures=${taskState.totalFailures}, escalationCount=${taskState.escalationCount}/${maxEscalations}) ---`,
     `Last Verdict: ${taskState.lastVerdict || 'unknown'}`,
     `Last Summary: ${taskState.lastSummary || '(none)'}`,
     `Last Issues:\n${JSON.stringify(taskState.lastIssues || [], null, 2)}`,
     '',
     '--- ORCHESTRATOR ESCALATION CONTEXT ---',
-    extraPrompt || '(No additional notes provided; focus on resolving the recorded verification issues.)',
+    extraPrompt || '(No additional notes provided; focus strictly on resolving the recorded verification issues.)',
     '',
     '--- CURRENT GIT STATUS & DIFF STAT ---',
     diffInfo.status || '(clean)',
@@ -1166,44 +1522,78 @@ async function handleEscalate(opts) {
     timeoutSec,
     logPath: agPaths.logPath,
     tmpDir: agPaths.tmpDir,
+    verbose: Boolean(opts.verbose),
   });
 
-  const ok = execRes.code === 0 && !execRes.timedOut;
+  const codexOk = execRes.code === 0 && !execRes.timedOut;
+  let postCmdRes = null;
+  if (mode === 'fix' && codexOk && opts.postCmd) {
+    postCmdRes = await runPostCommand(opts, execDir, agPaths.logPath, taskId);
+    taskState.lastPostCmd = postCmdRes;
+  }
+
+  const afterDiff = mode === 'fix' ? await collectWorktreeDiffSummary(execDir, taskState.baseSha || 'HEAD') : diffInfo;
+  const ok = codexOk && (!postCmdRes || postCmdRes.ok);
+
+  if (mode === 'fix') {
+    taskState.escalationCount = (taskState.escalationCount || 0) + 1;
+  }
   taskState.status = mode === 'fix' ? 'escalated_fixed' : 'escalated_analyzed';
   pushHistory(taskState, {
     command: 'escalate',
     mode,
     profile,
     reasoningEffort: execRes.reasoningEffort,
+    inPlace,
+    escalationCount: taskState.escalationCount,
     sandbox,
     exitCode: execRes.code,
     timedOut: execRes.timedOut,
+    postCmdOk: postCmdRes ? postCmdRes.ok : null,
     durationMs: execRes.durationMs,
   });
   saveState(agPaths.statePath, state);
 
-  emitOutput(
-    {
-      ok,
-      command: 'escalate',
-      mode,
-      taskId,
-      profile,
-      profileSource: execRes.profileSource,
-      reasoningEffort: execRes.reasoningEffort,
-      sandbox,
-      worktreePath: execDir,
-      consecutiveFailures: taskState.consecutiveFailures,
-      escalateRecommended: taskState.escalateRecommended,
-      exitCode: execRes.code,
-      timedOut: execRes.timedOut,
-      durationMs: execRes.durationMs,
-      statePath: agPaths.statePath,
-      logPath: agPaths.logPath,
-      summary: truncateText(execRes.finalMessage, MAX_FINAL_MSG_CHARS),
-    },
-    execRes.tailLines
-  );
+  const maxChars = opts.verbose ? MAX_FINAL_MSG_CHARS_VERBOSE : MAX_FINAL_MSG_CHARS;
+  const output = {
+    ok,
+    command: 'escalate',
+    mode,
+    taskId,
+    profile,
+    profileSource: execRes.profileSource,
+    reasoningEffort: execRes.reasoningEffort,
+    sandbox,
+    inPlace,
+    worktreePath: execDir,
+    consecutiveFailures: taskState.consecutiveFailures,
+    escalationCount: taskState.escalationCount,
+    maxEscalations,
+    escalationCapReached: taskState.escalationCount >= maxEscalations,
+    escalateRecommended: taskState.escalateRecommended,
+    exitCode: execRes.code,
+    timedOut: execRes.timedOut,
+    durationMs: execRes.durationMs,
+    gitStatus: afterDiff.status,
+    diffStat: afterDiff.diffStat,
+    statePath: agPaths.statePath,
+    logPath: agPaths.logPath,
+    summary: truncateText(execRes.finalMessage, maxChars),
+  };
+
+  if (postCmdRes) {
+    output.postCmd = postCmdRes;
+  }
+  if (execRes.timedOut) {
+    output.resumeHint =
+      'Escalation timed out, but partial edits above remain in the workspace. Inspect diffStat before deciding whether to run a focused follow-up or report to the Coordinator.';
+  }
+
+  emitOutput(output, {
+    tailLines: execRes.tailLines,
+    includeTail: !codexOk,
+    verbose: Boolean(opts.verbose),
+  });
 
   process.exitCode = ok ? 0 : 1;
 }
@@ -1217,81 +1607,85 @@ async function handleCleanup(opts) {
   const worktreePath = agPaths.worktreePath;
   const branch = `codex/${taskId}`;
 
+  const existingState = fs.existsSync(agPaths.statePath) ? loadState(agPaths.statePath) : null;
+  const existingTask = existingState?.tasks?.[taskId] || null;
+  const wasInPlace = Boolean(existingTask?.inPlace && !fs.existsSync(worktreePath));
+
   let worktreeRemoved = false;
   let branchDeleted = false;
   const notes = [];
 
-  if (fs.existsSync(worktreePath)) {
-    const rmArgs = opts.force
-      ? ['worktree', 'remove', '--force', worktreePath]
-      : ['worktree', 'remove', worktreePath];
-    let rmRes = await runGit(rmArgs, repoRoot);
-    if (!rmRes.ok && !opts.force) {
-      // Retry with --force if untracked/modified files block clean removal when requested?
-      // Report clearly so callers don't silently lose uncommitted work unless --force is passed.
-      throw new Error(
-        `Failed to remove worktree "${worktreePath}" (pass --force if it has uncommitted changes): ${rmRes.stderr}`
-      );
-    }
-    if (!rmRes.ok) {
-      throw new Error(`Failed to remove worktree "${worktreePath}": ${rmRes.stderr}`);
-    }
-    worktreeRemoved = true;
+  if (wasInPlace) {
+    notes.push('Task ran in-place inside an existing workspace/worktree; skipped worktree and branch deletion.');
   } else {
-    notes.push('Worktree directory did not exist; skipped removal.');
-  }
-
-  await runGit(['worktree', 'prune'], repoRoot);
-
-  // Remove empty .worktrees directory if nothing remains inside
-  if (fs.existsSync(agPaths.worktreesDir)) {
-    const remaining = fs.readdirSync(agPaths.worktreesDir);
-    if (remaining.length === 0) {
-      fs.rmdirSync(agPaths.worktreesDir);
-    }
-  }
-
-  if (opts.deleteBranch) {
-    const branchCheck = await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot);
-    if (branchCheck.ok) {
-      const delFlag = opts.force ? '-D' : '-d';
-      const delRes = await runGit(['branch', delFlag, branch], repoRoot);
-      if (!delRes.ok) {
+    if (fs.existsSync(worktreePath)) {
+      const rmArgs = opts.force
+        ? ['worktree', 'remove', '--force', worktreePath]
+        : ['worktree', 'remove', worktreePath];
+      const rmRes = await runGit(rmArgs, repoRoot);
+      if (!rmRes.ok && !opts.force) {
         throw new Error(
-          `Worktree removed, but failed to delete branch "${branch}" (use --force to delete unmerged branch): ${delRes.stderr}`
+          `Failed to remove worktree "${worktreePath}" (pass --force if it has uncommitted changes): ${rmRes.stderr}`
         );
       }
-      branchDeleted = true;
+      if (!rmRes.ok) {
+        throw new Error(`Failed to remove worktree "${worktreePath}": ${rmRes.stderr}`);
+      }
+      worktreeRemoved = true;
     } else {
-      notes.push(`Branch "${branch}" did not exist; skipped deletion.`);
+      notes.push('Worktree directory did not exist; skipped removal.');
+    }
+
+    await runGit(['worktree', 'prune'], repoRoot);
+
+    if (fs.existsSync(agPaths.worktreesDir)) {
+      const remaining = fs.readdirSync(agPaths.worktreesDir);
+      if (remaining.length === 0) {
+        fs.rmdirSync(agPaths.worktreesDir);
+      }
+    }
+
+    if (opts.deleteBranch) {
+      const branchCheck = await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoRoot);
+      if (branchCheck.ok) {
+        const delFlag = opts.force ? '-D' : '-d';
+        const delRes = await runGit(['branch', delFlag, branch], repoRoot);
+        if (!delRes.ok) {
+          throw new Error(
+            `Worktree removed, but failed to delete branch "${branch}" (use --force to delete unmerged branch): ${delRes.stderr}`
+          );
+        }
+        branchDeleted = true;
+      } else {
+        notes.push(`Branch "${branch}" did not exist; skipped deletion.`);
+      }
     }
   }
 
-  if (fs.existsSync(agPaths.statePath)) {
-    const state = loadState(agPaths.statePath);
-    if (state.tasks[taskId]) {
-      if (opts.purgeState) {
-        delete state.tasks[taskId];
-      } else {
-        state.tasks[taskId].status = 'cleaned';
-        state.tasks[taskId].cleanedAt = new Date().toISOString();
-        pushHistory(state.tasks[taskId], {
-          command: 'cleanup',
-          worktreeRemoved,
-          branchDeleted,
-        });
-      }
-      saveState(agPaths.statePath, state);
+  if (existingState && existingState.tasks[taskId]) {
+    if (opts.purgeState) {
+      delete existingState.tasks[taskId];
+    } else {
+      existingState.tasks[taskId].status = 'cleaned';
+      existingState.tasks[taskId].cleanedAt = new Date().toISOString();
+      pushHistory(existingState.tasks[taskId], {
+        command: 'cleanup',
+        inPlace: wasInPlace,
+        worktreeRemoved,
+        branchDeleted,
+      });
     }
+    saveState(agPaths.statePath, existingState);
   }
 
   emitOutput({
     ok: true,
     command: 'cleanup',
     taskId,
-    worktreePath,
+    inPlace: wasInPlace,
+    worktreePath: wasInPlace ? repoRoot : worktreePath,
     worktreeRemoved,
-    branch,
+    branch: wasInPlace ? existingTask?.branch || 'HEAD' : branch,
     branchDeleted,
     statePath: agPaths.statePath,
     notes,

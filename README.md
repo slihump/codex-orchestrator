@@ -8,12 +8,13 @@ Everything (always-on orchestration rules, 4 slash skills, and a zero-dependency
 
 ## Features
 
-- **Zero MCP servers, zero external dependencies:** Runs `codex exec` directly via `child_process.spawn` argument arrays (`shell: false`).
-- **Isolated Git worktrees:** Workers edit and test inside `.worktrees/<taskId>` on branch `codex/<taskId>`. Ephemeral paths (`.worktrees/`, `.ag-codex/`) are excluded locally via `.git/info/exclude`, never polluting `.gitignore`.
-- **Clean Orchestrator context:** Full raw logs are saved to `.ag-codex/logs/<taskId>.log`; stdout returns only a compact JSON summary plus the last 40 log lines.
-- **Structured independent verification:** `/codex-verify` runs `astra` in strictly `read-only` mode with `--output-schema` to return a `PASS` / `FAIL` JSON verdict.
-- **Automatic escalation guardrail:** Consecutive verification failures are tracked per `taskId` in `.ag-codex/state.json`. After **2 consecutive `FAIL`s** (`escalateRecommended: true`), `sol` retries are blocked (`exit 2`) so the workflow escalates to `/codex-escalate`.
-- **Timeout protection:** Default 600s timeout per run with process-group `SIGTERM` → 5s grace → `SIGKILL` cleanup.
+- **Zero MCP servers, zero external dependencies:** Runs `codex exec`, `git`, and optional host `--post-cmd` builds via `child_process.spawn` argument arrays (`shell: false`).
+- **Smart Git worktree handling (no double-nesting):** Creates `.worktrees/<taskId>` (`codex/<taskId>`) in a normal checkout, and **automatically runs in-place** when already inside an isolated linked Git worktree (such as an Antigravity `/swarm` worker). Ephemeral paths (`.worktrees/`, `.ag-codex/`) are excluded locally via `.git/info/exclude`.
+- **Host-side `--post-cmd` execution:** Runs build/test commands (e.g., `./gradlew`, `npm test`) right after `work` or `escalate --mode fix` inside the runner, stores the outcome in `.ag-codex/state.json`, and forwards it to `/codex-verify` so the verifier sees real host test results without extra Orchestrator turns.
+- **Token-lean Orchestrator context:** Full raw logs are saved to `.ag-codex/logs/<taskId>.log`; stdout returns a compact JSON summary (capped at 2000 chars by default) and omits the log tail on clean success (`--verbose` restores full output).
+- **Anti-moving-goalposts verification:** `/codex-verify` runs `astra` in strictly `read-only` mode with `--output-schema` (`PASS` / `FAIL` JSON). On follow-up rounds after a `FAIL`, it automatically switches to `reverify` scope (injecting `lastIssues`) to verify prior fixes and regressions without looping on brand-new speculative nitpicks.
+- **Double escalation guardrail:** After **2 consecutive `FAIL`s** (`escalateRecommended: true`), `sol` retries are blocked (`exit 2`). Direct Astra fixes (`escalate --mode fix`) are also capped at **`--max-escalations 2`** (`escalationCapReached: true`, `exit 2`) to prevent runaway `escalate ↔ verify` loops.
+- **Timeout protection & resume hints:** Default 600s timeout per run with process-group `SIGTERM` → 5s grace → `SIGKILL` cleanup, returning `diffStat` and a `resumeHint` on timeout.
 
 ---
 
@@ -23,9 +24,9 @@ Everything (always-on orchestration rules, 4 slash skills, and a zero-dependency
 | --- | --- | --- | --- | --- | --- |
 | **Orchestrator** | Antigravity primary agent (`Neon`, high) | — | — | — | Analyze codebase, write `PLAN.md` & acceptance criteria, orchestrate skills |
 | **Advisor** | `/codex-advise` (`advise`) | `astra` (`gpt-6.2-astra`) | `xhigh` | `read-only` | Pre-implementation architecture, concurrency, and risk review |
-| **Worker** | `/codex-work` (`work`) | `sol` (`gpt-6.2-sol`) | `high` | `workspace-write` | Scoped implementation & test execution in `.worktrees/<taskId>` |
-| **Verifier** | `/codex-verify` (`verify`) | `astra` (`gpt-6.2-astra`) | `high` | `read-only` | Independent audit of diff, edge cases, numeric/logical consistency, and tests |
-| **Escalation** | `/codex-escalate` (`escalate`) | `astra` (`gpt-6.2-astra`) | `xhigh` | `workspace-write` (`fix`) / `read-only` (`analyze`) | Direct Astra fix or read-only cross root-cause analysis after 2 consecutive failures |
+| **Worker** | `/codex-work` (`work`) | `sol` (`gpt-6.2-sol`) | `high` | `workspace-write` | Scoped 5–10 min implementation slice + optional `--post-cmd` |
+| **Verifier** | `/codex-verify` (`verify`) | `astra` (`gpt-6.2-astra`) | `high` | `read-only` | Independent audit (`full` first pass, automatic `reverify` on follow-up rounds) |
+| **Escalation** | `/codex-escalate` (`escalate`) | `astra` (`gpt-6.2-astra`) | `xhigh` | `workspace-write` (`fix`) / `read-only` (`analyze`) | Direct Astra fix (capped at 2 runs) or read-only cross root-cause analysis |
 
 > All subcommands support `--effort <low|medium|high|xhigh|max|ultra>` and `--profile <name>` overrides.
 
@@ -35,9 +36,9 @@ Everything (always-on orchestration rules, 4 slash skills, and a zero-dependency
 
 ```text
 codex-orchestrator/
-├── plugin.json                      # Antigravity plugin manifest
+├── plugin.json                      # Antigravity plugin manifest (v1.1.0)
 ├── assets/logo.svg                  # Plugin icon
-├── rules/AGENTS.md                  # Always-on orchestration rules (project rules always win)
+├── rules/AGENTS.md                  # Always-on orchestration & Swarm hygiene rules
 ├── scripts/codex-runner.mjs         # Zero-dependency Node.js ESM runner
 └── skills/
     ├── codex-advise/SKILL.md        # /codex-advise
@@ -82,7 +83,7 @@ agy plugin validate --strict .
 agy plugin install .
 ```
 
-### Option 2: Direct Copy (Antigravity Desktop / IDE without `agy` CLI)
+### Option 2: Direct Copy (Antigravity Desktop / IDE)
 ```bash
 git clone https://github.com/slihump/codex-orchestrator.git ~/.gemini/config/plugins/codex-orchestrator
 ```
@@ -104,17 +105,24 @@ Common options:
 - `--profile <name>` — Override Codex profile name
 - `--base <git-ref>` — Base commit/branch for worktree creation & diffing
 - `--timeout <seconds>` — Execution timeout in seconds (default: `600`)
+- `--verbose` — Include full summary (8000 chars) and log tail even on success
+
+Worktree & host build options (`work` / `escalate --mode fix`):
+- `--in-place` / `--create-worktree` — Control in-place vs `.worktrees/<taskId>` (linked Git worktrees auto-default to in-place)
+- `--post-cmd <cmd>` — Run host build/test command after Codex exits (`shell: false`, no shell operators)
+- `--post-arg <arg>` / `--post-env <KEY=VAL>` — Repeatable extra arguments / environment variables for `--post-cmd`
+- `--post-cmd-timeout <seconds>` — Timeout for `--post-cmd` (default: `300`)
 
 Subcommand-specific options:
 - `work`: `--force` (override 2-failure escalation guardrail)
-- `verify`: `--criteria <text>`, `--criteria-file <path>`, `--worktree <path>`
-- `escalate`: `--mode <fix|analyze>` (default: `fix`)
+- `verify`: `--criteria <text>`, `--criteria-file <path>`, `--worktree <path>`, `--scope <auto|full|reverify>`, `--max-escalations <n>`
+- `escalate`: `--mode <fix|analyze>` (default: `fix`), `--max-escalations <n>` (default: `2`), `--force`
 - `cleanup`: `--delete-branch`, `--force`, `--purge-state`
 
 Exit codes:
 - `0` — Success (or `verify` verdict `PASS`)
-- `1` — Runner / CLI / Git / timeout error
-- `2` — Verification `FAIL` or escalation guardrail triggered
+- `1` — Runner / CLI / Git / timeout / post-cmd error
+- `2` — Verification `FAIL` or escalation guardrail/cap triggered
 
 ---
 

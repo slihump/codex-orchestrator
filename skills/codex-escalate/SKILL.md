@@ -3,8 +3,8 @@ name: codex-escalate
 description: >-
   Escalate a task after 2 consecutive verification failures (escalateRecommended:
   true) by stopping Sol retries and switching either to a direct Astra
-  workspace-write fix or a read-only cross root-cause analysis with the
-  Orchestrator.
+  workspace-write fix (capped at maxEscalations) or a read-only cross
+  root-cause analysis with the Orchestrator.
 ---
 
 # Codex Escalate (Repeated Failure Recovery)
@@ -17,15 +17,16 @@ Use [codex-runner.mjs](../../scripts/codex-runner.mjs) located at `${PLUGIN_ROOT
 
 ## Choose an Escalation Mode
 
-1. **Direct Fix (`--mode fix`, default)** — Use when the failure domain is clear and `astra` (`xhigh` by default, `workspace-write`) should directly patch `.worktrees/<taskId>` and verify tests:
+1. **Direct Fix (`--mode fix`, default)** — Use when the failure domain is clear and `astra` (`xhigh` by default, `workspace-write`) should directly patch the workspace and optionally run `--post-cmd`:
    ```bash
    node "${PLUGIN_ROOT}/scripts/codex-runner.mjs" escalate \
      --cwd "<target-repo-path>" \
      --task-id "<task-id>" \
      --mode fix \
-     --prompt "<orchestrator diagnosis, constraints, and what failed twice>"
+     --prompt "<concise orchestrator constraints; lastIssues are auto-injected>" \
+     --post-cmd "./gradlew :app:testDebugUnitTest"
    ```
-2. **Cross Root-Cause Analysis (`--mode analyze`)** — Use when root cause is ambiguous or architectural; `astra` (`xhigh` by default) runs strictly `read-only` so Orchestrator (`Neon`) can cross-check Astra's hypotheses against its own analysis before any further edits:
+2. **Cross Root-Cause Analysis (`--mode analyze`)** — Use when root cause is ambiguous or architectural; `astra` (`xhigh` by default) runs strictly `read-only` so Orchestrator (`Neon`) can cross-check hypotheses before any further edits:
    ```bash
    node "${PLUGIN_ROOT}/scripts/codex-runner.mjs" escalate \
      --cwd "<target-repo-path>" \
@@ -34,8 +35,16 @@ Use [codex-runner.mjs](../../scripts/codex-runner.mjs) located at `${PLUGIN_ROOT
      --prompt "<orchestrator hypotheses and questions for cross-checking>"
    ```
 
-## After Escalation
+Optional flags:
+- `--max-escalations <n>`: hard cap on `--mode fix` runs (default: `2`).
+- `--post-cmd <cmd>` / `--post-arg <arg>` / `--post-env <KEY=VAL>`: run host build/test right after `--mode fix`.
+- `--in-place` / `--create-worktree`: override automatic linked-worktree detection.
+- `--effort <level>`: override the default `xhigh` reasoning effort.
+- `--verbose`: include full summary (8000 chars) and log tail even on success.
 
-- The runner automatically injects the recorded failure count and `lastIssues` from `.ag-codex/state.json`, saves full output to `.ag-codex/logs/<task-id>.log`, and prints the compact summary + last 40 lines.
-- After `--mode fix`, always re-run `/codex-verify` on `<task-id>` to confirm `verdict: "PASS"` before integrating and running `cleanup`.
-- After `--mode analyze`, synthesize Astra's findings with your own analysis, update `PLAN.md` if needed, and decide whether to run `--mode fix` or resolve with user input.
+## Hard Cap & After Escalation
+
+- **Never poll `manage_task(status)`** while the command is running in the background; wait for the completion notification.
+- The runner automatically injects `lastIssues` from `.ag-codex/state.json` — avoid re-reading dozens of source files just to restate what the verifier already reported.
+- **Escalation cap (`blockedByEscalationCap: true`, exit code `2`):** After `maxEscalations` (default `2`) fix attempts without a `PASS`, **stop looping** and report the remaining issues to the Coordinator or User (or run `--mode analyze` once). Do not blindly bypass the cap with `--force`.
+- After `--mode fix`, re-run `/codex-verify` on `<task-id>` (it automatically uses `reverify` scope) to confirm `verdict: "PASS"` before integrating and running `cleanup`.
