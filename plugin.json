@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "codex-orchestrator",
+  "displayName": "Codex Orchestrator",
+  "version": "1.0.0",
+  "repository": "https://github.com/slihump/codex-orchestrator",
+  "logo": "assets/logo.svg",
+  "description": "MCP-free native orchestration bundle that coordinates Codex CLI (Sol worker & Astra advisor/verifier) in isolated Git worktrees with structured verification and automatic escalation.",
+  "suggestedPrompts": [
+    "Analyze this codebase, draft PLAN.md with testable acceptance criteria, and run /codex-advise before implementation",
+    "Implement the planned task in an isolated worktree using /codex-work and independently audit it with /codex-verify",
+    "Escalate a task that failed verification twice using /codex-escalate"
+  ]
+}
